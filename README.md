@@ -34,11 +34,24 @@
   <a href="https://www.splitin.net/tech-stack/open-internal-tools/in-app-otp">www.splitin.net/tech-stack/open-internal-tools/in-app-otp</a>
 </p>
 
-<p align="center">
-  <img src="docs/banner.webp" alt="in-app-otp by SplitInTech — Viewer sees code, verifier confirms, transaction proceeds">
-</p>
+**Confirm a handoff between two people who already have your app open.**
 
-# One actor sees the code. Another must enter it. The sensitive step cannot continue until they do.
+![An example code display on one device beside the code entry form on the other](docs/screenshots/overview.png)
+
+*The package’s React components inside a two-screen demo. The four digits are an inert example.*
+
+[Quick start](#getting-started) · [React components](#react-usage) · [Server](#server-usage) · [HTTP contract](#http-contract)
+
+## Rehearse a handoff
+
+At a pickup desk, the customer can show a code while a staff member enters it. At a rental return, the two screens can confirm that the person at the counter is working on the intended return.
+
+1. Create a test challenge for a single handoff on the server. Open the viewer and verifier separately.
+2. Show the digits with `OtpCodeDisplay`. On the other screen, connect `OtpEntryForm` to the verification request.
+3. Try an incorrect code, an expired challenge and a successful handoff. Refresh both views and confirm that the completed handoff cannot be repeated.
+4. Keep the protected step behind the server result. A locally complete form only means the user entered enough digits.
+
+The [examples](examples) include integration starting points for existing applications.
 
 Framework-neutral primitives for when one authenticated **viewer** should see a 4-digit code in-app and an authenticated **verifier** must enter it before a tour, trip, booking, or order can proceed.
 
@@ -223,10 +236,6 @@ The guide initiates the live-tour start, the renter sees the OTP in-app, and the
 This folder is product-tech an individual contributor owns end to end. SplitIn engineering: **Tech 51%. Business 50.** We invest **45% as R&D** back to the open-source tools SplitIn uses. MVP first, then merge with tests, trust-me-bro benchmarks, and live user tests. We build fast and then refine — every contributor brings an acquaintance after building the building blocks of the architecture. Every project would be allotted funds. Full mission and stack: [splitin.net/tech-stack](https://www.splitin.net/tech-stack). Hub: [open-internal-tools](https://github.com/splitintech/open-internal-tools).
 
 Own this package end to end — or explore SplitIn tech careers — at **[https://www.splitin.net/careers-requests](https://www.splitin.net/careers-requests)**.
-
-<p align="center">
-  <img src="docs/banner.webp" alt="in-app-otp by SplitInTech — Viewer sees code, verifier confirms, transaction proceeds">
-</p>
 
 ## License
 

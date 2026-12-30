@@ -213,7 +213,7 @@ Apply `SUPABASE_IN_APP_OTP_MIGRATION_SQL` before switching an existing host to t
 
 Custom stores must implement replacement as one transaction and write attempts and terminal status only while a challenge is still active and unexpired. Return the row only when the requested write happened and return `null` for a lost race. Keep the challenge ID, participants, expiry and attempt limit fixed after issuance.
 
-To rehearse the packaged host locally, install PostgreSQL server command-line tools and run `npx playwright install chromium webkit`, `npm run build`, then `npm run check:host`. On Linux, add `--with-deps` to install browser system dependencies. The fixture creates a disposable local database and uses independent authenticated Chromium and WebKit contexts. [Readiness verification](docs/plans/2026-12-30-functional-readiness-implementation.md).
+To rehearse the packaged host locally, install PostgreSQL 15 or newer and [PostgREST 18.0](https://github.com/PostgREST/postgrest/releases/tag/v18.0). Put `postgrest` on `PATH` or set `OTP_TEST_POSTGREST` to its executable. If `pg_config` points to another installation, set `OTP_TEST_PG_BIN` to the desired PostgreSQL `bin` directory. Run `npx playwright install chromium webkit`, `npm run build`, then `npm run check:host`. On Linux, add `--with-deps` to install browser system dependencies. The fixture creates a disposable local database, sends requests through a loopback PostgREST server, and uses independent authenticated Chromium and WebKit contexts. [Readiness verification](docs/plans/2026-12-30-functional-readiness-implementation.md).
 
 ## Django / Rickshaw guidance
 

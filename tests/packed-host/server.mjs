@@ -6,63 +6,17 @@ import {
   generateNumericOtp, generateOtpId, hashOtpCode,
 } from "@splitin/in-app-otp/server";
 import { createOtpExpressHandler } from "@splitin/in-app-otp/adapters/express";
-import { SupabaseOtpChallengeStore } from "@splitin/in-app-otp/adapters/supabase";
+import { createOtpStore } from "./postgrest-client.mts";
 
 const base = JSON.parse(process.env.OTP_FIXTURE_DATABASE);
 const db = new pg.Pool(base);
-const otpDb = new pg.Pool({ ...base, user: "service_role" });
-
-// Test transport for the production adapter's PostgREST calls. PostgreSQL
-// executes the packaged migration, role grants, queries and transactions.
-const otpClient = {
-  from(table) {
-    if (table !== "in_app_otp_challenges") throw new Error("Unexpected OTP fixture table");
-    return {
-      select() {
-        const filters = [];
-        const query = {
-          eq(key, value) {
-            const columns = ["id", "status", "tenant_id", "purpose", "subject_type", "subject_id"];
-            if (!columns.includes(key)) throw new Error("Unexpected OTP fixture filter");
-            filters.push([key, value]);
-            return query;
-          },
-          async maybeSingle() {
-            const where = filters.map(([key], i) => key + " = $" + (i + 1)).join(" and ");
-            const { rows } = await otpDb.query(
-              "select * from public.in_app_otp_challenges where " + where,
-              filters.map(([, value]) => value),
-            );
-            if (rows.length > 1) throw new Error("More than one OTP fixture row matched");
-            return { data: rows[0] ?? null, error: null };
-          },
-        };
-        return query;
-      },
-    };
-  },
-  async rpc(name, args) {
-    let query;
-    let values;
-    if (name === "in_app_otp_replace") {
-      query = "select public.in_app_otp_replace($1, $2) as data";
-      values = [args.p_table, args.p_challenge];
-    } else if (name === "in_app_otp_transition") {
-      query = "select public.in_app_otp_transition($1, $2, $3, $4, $5) as data";
-      values = [args.p_table, args.p_action, args.p_now, args.p_id, args.p_reason];
-    } else {
-      throw new Error("Unknown OTP fixture RPC");
-    }
-    const { rows } = await otpDb.query(query, values);
-    return { data: rows[0].data, error: null };
-  },
-};
+const store = createOtpStore(process.env.OTP_FIXTURE_POSTGREST_URL, process.env.OTP_FIXTURE_POSTGREST_TOKEN);
 
 const participantAllowed = createDefaultOtpAuthorization();
 const handler = createOtpExpressHandler({
   getActor: (req) => req.actor,
   deps: {
-    store: new SupabaseOtpChallengeStore({ client: otpClient }),
+    store,
     clock: createSystemClock(),
     generateCode: generateNumericOtp,
     generateId: generateOtpId,
@@ -149,5 +103,5 @@ const server = createServer(async (request, response) => {
 
 server.listen(0, "127.0.0.1", () => process.send(server.address().port));
 process.on("disconnect", () => server.close(async () => {
-  await Promise.all([db.end(), otpDb.end()]);
+  await db.end();
 }));

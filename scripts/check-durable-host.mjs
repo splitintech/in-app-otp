@@ -1,22 +1,29 @@
 import assert from "node:assert/strict";
-import { execFileSync, fork } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { execFileSync, fork, spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import pg from "pg";
+import { SignJWT } from "jose";
+import { PostgrestClient } from "@supabase/postgrest-js";
 import { chromium, devices, webkit } from "playwright";
 
 const root = process.cwd();
 const temp = await mkdtemp(join(tmpdir(), "otp-host-"));
 const consumer = join(temp, "consumer");
 const pgBin = process.env.OTP_TEST_PG_BIN ?? execFileSync("pg_config", ["--bindir"], { encoding: "utf8" }).trim();
+const postgrestBinary = process.env.OTP_TEST_POSTGREST ?? "postgrest";
 const dbOptions = { host: temp, database: "postgres", user: "otp_fixture_admin", port: 5432 };
 const workers = new Set();
 let postgresqlStarted = false;
+let postgrest;
+let postgrestUrl;
+let serviceToken;
 let db;
 let mobile;
 let safari;
@@ -33,9 +40,62 @@ function run(command, args, cwd = root) {
   return execFileSync(command, args, { cwd, encoding: "utf8" });
 }
 
+async function startPostgrest() {
+  const reserving = createServer().listen(0, "127.0.0.1");
+  await once(reserving, "listening");
+  const { port } = reserving.address();
+  await new Promise((resolve) => reserving.close(resolve));
+  postgrestUrl = "http://127.0.0.1:" + port;
+
+  const database = new URL("postgresql://otp_fixture_authenticator@localhost/postgres");
+  database.searchParams.set("host", temp);
+  const jwtSecret = randomBytes(32).toString("hex");
+  serviceToken = await new SignJWT({ role: "service_role" })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt()
+    .setExpirationTime("15m")
+    .sign(new TextEncoder().encode(jwtSecret));
+
+  postgrest = spawn(postgrestBinary, [], {
+    env: {
+      PATH: process.env.PATH,
+      DYLD_LIBRARY_PATH: process.env.DYLD_LIBRARY_PATH,
+      PGRST_DB_URI: database.toString(),
+      PGRST_DB_SCHEMAS: "public",
+      PGRST_DB_ANON_ROLE: "anon",
+      PGRST_JWT_SECRET: jwtSecret,
+      PGRST_SERVER_HOST: "127.0.0.1",
+      PGRST_SERVER_PORT: String(port),
+    },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (postgrest.exitCode !== null || postgrest.signalCode !== null) break;
+    const response = await fetch(postgrestUrl, { signal: AbortSignal.timeout(250) }).catch(() => null);
+    if (response?.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    await delay(100);
+  }
+  throw new Error("PostgREST did not become ready on loopback");
+}
+
+async function stopPostgrest() {
+  if (!postgrest || postgrest.exitCode !== null || postgrest.signalCode !== null) return;
+  const stopped = once(postgrest, "exit");
+  postgrest.kill();
+  await stopped;
+}
+
 async function startHost() {
   const worker = fork(join(consumer, "server.mjs"), [], {
-    env: { ...process.env, OTP_FIXTURE_DATABASE: JSON.stringify(dbOptions) },
+    env: {
+      ...process.env,
+      OTP_FIXTURE_DATABASE: JSON.stringify(dbOptions),
+      OTP_FIXTURE_POSTGREST_URL: postgrestUrl,
+      OTP_FIXTURE_POSTGREST_TOKEN: serviceToken,
+    },
   });
   workers.add(worker);
   worker.once("exit", () => workers.delete(worker));
@@ -96,6 +156,11 @@ async function signIn(context, origin, token) {
 }
 
 try {
+  const postgrestVersion = run(postgrestBinary, ["--version"]).trim();
+  assert.match(postgrestVersion, /^PostgREST 18\.0(?:\s|$)/i);
+  const postgresVersion = run(join(pgBin, "postgres"), ["--version"]).trim();
+  const postgresMajor = Number(postgresVersion.match(/PostgreSQL\) (\d+)/)?.[1]);
+  assert.ok(postgresMajor >= 15, "PostgREST 18.0 requires PostgreSQL 15 or newer. Set OTP_TEST_PG_BIN to its bin directory.");
   await mkdir(consumer);
   await writeFile(join(consumer, "package.json"), '{"private":true,"type":"module"}\n');
   const [pack] = JSON.parse(run("npm", ["pack", "--json", "--pack-destination", temp]));
@@ -104,9 +169,11 @@ try {
   await cp(join(root, "tests", "packed-host"), consumer, { recursive: true });
   const consumerModules = join(consumer, "node_modules");
   await symlink(join(root, "node_modules", "pg"), join(consumerModules, "pg"), "dir");
+  await symlink(join(root, "node_modules", "@supabase"), join(consumerModules, "@supabase"), "dir");
   await symlink(join(root, "node_modules", "@types"), join(consumerModules, "@types"), "dir");
   run(join(root, "node_modules", ".bin", "tsc"), [
-    "--noEmit", "--strict", "--module", "NodeNext", "--target", "es2022", "--jsx", "react-jsx", "browser.tsx",
+    "--noEmit", "--strict", "--module", "NodeNext", "--target", "es2022", "--jsx", "react-jsx",
+    "browser.tsx", "postgrest-client.mts",
   ], consumer);
   run(join(root, "node_modules", ".bin", "esbuild"), [
     "browser.tsx", "--bundle", "--jsx=automatic", "--platform=browser", "--outfile=browser.js",
@@ -124,7 +191,10 @@ try {
   await db.query(`
     create role anon;
     create role authenticated;
-    create role service_role login bypassrls;
+    create role service_role bypassrls;
+    create role otp_fixture_authenticator login noinherit;
+    grant anon, authenticated, service_role to otp_fixture_authenticator;
+    revoke create on schema public from public;
     create table sessions (token uuid primary key, actor_id uuid not null, tenant_id text not null);
     create table handoffs (
       subject_id text primary key, tenant_id text not null, viewer_id uuid not null, verifier_id uuid not null,
@@ -142,6 +212,21 @@ try {
            has_function_privilege('anon', 'public.in_app_otp_replace(regclass,jsonb)', 'EXECUTE') as rpc_caller
   `);
   assert.deepEqual(grants, { table_reader: false, rpc_caller: false });
+
+  await startPostgrest();
+  const anonymous = new PostgrestClient(postgrestUrl);
+  const anonymousRows = await anonymous.from("in_app_otp_challenges").select();
+  assert.equal(anonymousRows.data, null);
+  assert.ok(anonymousRows.status === 401 || anonymousRows.status === 403);
+  const anonymousRpc = await anonymous.rpc("in_app_otp_transition", {
+    p_table: "public.in_app_otp_challenges",
+    p_action: "expire",
+    p_now: new Date().toISOString(),
+    p_id: null,
+    p_reason: null,
+  });
+  assert.equal(anonymousRpc.data, null);
+  assert.ok(anonymousRpc.status === 401 || anonymousRpc.status === 403);
 
   let app = await startHost();
   await subject("restart");
@@ -271,10 +356,11 @@ try {
 
   const metadata = JSON.parse(await readFile(join(consumerModules, "@splitin", "in-app-otp", "package.json"), "utf8"));
   console.log("Packed OTP host passed with " + metadata.name + "@" + metadata.version + " on Node " + process.version);
-  console.log("PostgreSQL " + dbVersion.server_version + ", Chromium " + mobile.version() + " (Pixel 7), WebKit " + safari.version() + " (iPhone 13)");
+  console.log(postgrestVersion + ", PostgreSQL " + dbVersion.server_version + ", Chromium " + mobile.version() + " (Pixel 7), WebKit " + safari.version() + " (iPhone 13)");
   console.log("Verified authorization, restart, expiry, replacement, attempt lock, concurrent redemption, session loss and accessible mobile entry.");
 } finally {
   await Promise.allSettled([mobile?.close(), safari?.close(), ...[...workers].map(stopHost)]);
+  await stopPostgrest();
   await db?.end();
   if (postgresqlStarted) run(join(pgBin, "pg_ctl"), ["-D", join(temp, "data"), "-m", "fast", "-w", "stop"]);
   await rm(temp, { recursive: true, force: true });

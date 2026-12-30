@@ -8,7 +8,8 @@ type SupabaseQuery = {
 };
 
 export type SupabaseOtpClient = {
-  from(table: string): { select(columns?: string): SupabaseQuery };
+  // PostgREST's selected row type depends on the consumer's schema and query string.
+  from(table: string): { select(columns?: string): unknown };
   rpc(name: string, args: Record<string, unknown>): PromiseLike<DatabaseResult>;
 };
 
@@ -98,13 +99,17 @@ export class SupabaseOtpChallengeStore implements OtpChallengeStore {
 
   async findById(challengeId: string): Promise<OtpChallengeRecord | null> {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(challengeId)) return null;
-    const data = await unwrap(this.client.from(this.table).select("*").eq("id", challengeId).maybeSingle());
+    const data = await unwrap(this.selectRows().eq("id", challengeId).maybeSingle());
     return data ? fromDb(data) : null;
   }
 
   async findActiveBySubject(key: OtpChallengeKey): Promise<OtpChallengeRecord | null> {
-    const data = await unwrap(querySubject(this.client.from(this.table).select("*"), key).eq("status", "active").maybeSingle());
+    const data = await unwrap(querySubject(this.selectRows(), key).eq("status", "active").maybeSingle());
     return data ? fromDb(data) : null;
+  }
+
+  private selectRows(): SupabaseQuery {
+    return this.client.from(this.table).select("*") as SupabaseQuery;
   }
 
   incrementAttemptsAndMaybeLock(challengeId: string, _maxAttempts: number, now: Date): Promise<OtpChallengeRecord | null> {

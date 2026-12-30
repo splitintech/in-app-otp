@@ -16,6 +16,7 @@ export type OtpHttpRequestLike = {
 };
 
 export type OtpHttpResponseLike = {
+  setHeader?(name: string, value: string): unknown;
   status(code: number): OtpHttpResponseLike;
   json(payload: unknown): void;
 };
@@ -30,7 +31,12 @@ function getChallengeId(req: OtpHttpRequestLike): string | undefined {
   if (req.params?.challengeId) return req.params.challengeId;
   const path = req.path ?? req.url ?? "";
   const match = path.match(/\/otp\/challenges\/([^/?]+)/);
-  return match ? decodeURIComponent(match[1]) : undefined;
+  if (!match) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return undefined;
+  }
 }
 
 function isCreateRoute(req: OtpHttpRequestLike) {
@@ -57,13 +63,14 @@ export function createOtpExpressHandler<Req extends OtpHttpRequestLike = OtpHttp
   options: OtpExpressRouteOptions<Req>,
 ) {
   return async function otpExpressHandler(req: Req, res: OtpHttpResponseLike) {
+    res.setHeader?.("Cache-Control", "no-store");
     try {
       const actor = await options.getActor(req);
       const tenantId = await options.parseTenant?.(req);
 
       if (isCreateRoute(req)) {
         const body = (req.body ?? {}) as CreateOtpChallengeInput;
-        const result = await createOtpChallenge({ ...body, tenantId: body.tenantId ?? tenantId ?? "", actor }, options.deps);
+        const result = await createOtpChallenge({ ...body, tenantId: tenantId ?? actor?.tenantId ?? body.tenantId ?? "", actor }, options.deps);
         res.status(result.ok ? 201 : statusForOtpCode(result.code)).json(result);
         return;
       }
@@ -95,11 +102,11 @@ export function createOtpExpressHandler<Req extends OtpHttpRequestLike = OtpHttp
       }
 
       res.status(404).json({ ok: false, code: "OTP_NOT_FOUND", message: "OTP route was not found" });
-    } catch (error) {
+    } catch {
       res.status(500).json({
         ok: false,
         code: "OTP_NOT_FOUND",
-        message: error instanceof Error ? error.message : "Unexpected OTP route error",
+        message: "Unexpected OTP route error",
       });
     }
   };

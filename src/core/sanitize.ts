@@ -1,7 +1,7 @@
 import type { OtpChallengeRecord, OtpPublicChallenge } from "./types";
 
-export function toPublicChallenge(challenge: OtpChallengeRecord, code?: string): OtpPublicChallenge {
-  const { codeHash: _codeHash, ...safe } = challenge;
+export function toPublicChallenge(challenge: OtpChallengeRecord & { plainCode?: string }, code?: string): OtpPublicChallenge {
+  const { codeHash: _codeHash, plainCode: _plainCode, ...safe } = challenge;
   return {
     ...safe,
     ...(code ? { code, codeAvailable: true } : { codeAvailable: false }),

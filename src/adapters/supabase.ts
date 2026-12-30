@@ -1,18 +1,16 @@
 import type { OtpChallengeKey, OtpChallengeRecord, OtpChallengeStore } from "../core/types";
 
+type DatabaseResult = { data: unknown; error: unknown };
+
 type SupabaseQuery = {
-  select(columns?: string): SupabaseQuery;
   eq(column: string, value: unknown): SupabaseQuery;
-  lt(column: string, value: unknown): SupabaseQuery;
-  single(): Promise<{ data: unknown; error: unknown }>;
-  maybeSingle(): Promise<{ data: unknown; error: unknown }>;
-  insert(values: unknown): SupabaseQuery;
-  update(values: unknown): SupabaseQuery;
-  order(column: string, options?: { ascending?: boolean }): SupabaseQuery;
+  maybeSingle(): PromiseLike<DatabaseResult>;
 };
 
 export type SupabaseOtpClient = {
-  from(table: string): SupabaseQuery;
+  // PostgREST's selected row type depends on the consumer's schema and query string.
+  from(table: string): { select(columns?: string): unknown };
+  rpc(name: string, args: Record<string, unknown>): PromiseLike<DatabaseResult>;
 };
 
 export type SupabaseOtpChallengeStoreOptions = {
@@ -72,14 +70,13 @@ function querySubject(query: SupabaseQuery, key: OtpChallengeKey) {
     .eq("subject_id", key.subjectId);
 }
 
-async function unwrapSingle(result: Promise<{ data: unknown; error: unknown }>): Promise<OtpChallengeRecord | null> {
+async function unwrap(result: PromiseLike<DatabaseResult>): Promise<unknown> {
   const { data, error } = await result;
   if (error) {
-    const message = typeof error === "object" && error && "message" in error ? String((error as { message: unknown }).message) : String(error);
-    if (/no rows|0 rows|not found/i.test(message)) return null;
+    const message = typeof error === "object" && error && "message" in error ? String(error.message) : String(error);
     throw new Error(message);
   }
-  return data ? fromDb(data) : null;
+  return data;
 }
 
 export class SupabaseOtpChallengeStore implements OtpChallengeStore {
@@ -92,88 +89,60 @@ export class SupabaseOtpChallengeStore implements OtpChallengeStore {
   }
 
   async upsertActiveChallenge(challenge: OtpChallengeRecord): Promise<OtpChallengeRecord> {
-    await querySubject(this.client.from(this.table), challenge)
-      .eq("status", "active")
-      .update({
-        status: "cancelled",
-        cancelled_at: challenge.createdAt.toISOString(),
-        updated_at: challenge.createdAt.toISOString(),
-        metadata: { cancelReason: "replaced_by_new_active_challenge" },
-      })
-      .select();
-
-    const inserted = await this.client.from(this.table).insert(toDb(challenge)).select("*").single();
-    const saved = await unwrapSingle(Promise.resolve(inserted));
+    const saved = await unwrap(this.client.rpc("in_app_otp_replace", {
+      p_table: `public."${this.table.replaceAll('"', '""')}"`,
+      p_challenge: toDb(challenge),
+    }));
     if (!saved) throw new Error("Supabase OTP insert returned no row");
-    return saved;
+    return fromDb(saved);
   }
 
-  findById(challengeId: string): Promise<OtpChallengeRecord | null> {
-    return unwrapSingle(this.client.from(this.table).select("*").eq("id", challengeId).maybeSingle());
+  async findById(challengeId: string): Promise<OtpChallengeRecord | null> {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(challengeId)) return null;
+    const data = await unwrap(this.selectRows().eq("id", challengeId).maybeSingle());
+    return data ? fromDb(data) : null;
   }
 
-  findActiveBySubject(key: OtpChallengeKey): Promise<OtpChallengeRecord | null> {
-    return unwrapSingle(querySubject(this.client.from(this.table).select("*"), key).eq("status", "active").maybeSingle());
+  async findActiveBySubject(key: OtpChallengeKey): Promise<OtpChallengeRecord | null> {
+    const data = await unwrap(querySubject(this.selectRows(), key).eq("status", "active").maybeSingle());
+    return data ? fromDb(data) : null;
   }
 
-  async incrementAttemptsAndMaybeLock(
-    challengeId: string,
-    maxAttempts: number,
-    now: Date,
-  ): Promise<OtpChallengeRecord | null> {
-    const current = await this.findById(challengeId);
-    if (!current) return null;
-    const attemptCount = current.attemptCount + 1;
-    const status = attemptCount >= maxAttempts && current.status === "active" ? "locked" : current.status;
-    return unwrapSingle(
-      this.client
-        .from(this.table)
-        .update({ attempt_count: attemptCount, status, updated_at: now.toISOString() })
-        .eq("id", challengeId)
-        .select("*")
-        .single(),
-    );
+  private selectRows(): SupabaseQuery {
+    return this.client.from(this.table).select("*") as SupabaseQuery;
+  }
+
+  incrementAttemptsAndMaybeLock(challengeId: string, _maxAttempts: number, now: Date): Promise<OtpChallengeRecord | null> {
+    return this.transitionOne("attempt", challengeId, now);
   }
 
   markVerified(challengeId: string, now: Date): Promise<OtpChallengeRecord | null> {
-    return unwrapSingle(
-      this.client
-        .from(this.table)
-        .update({ status: "verified", verified_at: now.toISOString(), updated_at: now.toISOString() })
-        .eq("id", challengeId)
-        .select("*")
-        .single(),
-    );
+    return this.transitionOne("verify", challengeId, now);
   }
 
   markCancelled(challengeId: string, now: Date, reason?: string): Promise<OtpChallengeRecord | null> {
-    return unwrapSingle(
-      this.client
-        .from(this.table)
-        .update({
-          status: "cancelled",
-          cancelled_at: now.toISOString(),
-          updated_at: now.toISOString(),
-          ...(reason ? { metadata: { cancelReason: reason } } : {}),
-        })
-        .eq("id", challengeId)
-        .select("*")
-        .single(),
-    );
+    return this.transitionOne("cancel", challengeId, now, reason);
   }
 
-  async expireBefore(now: Date): Promise<OtpChallengeRecord[]> {
-    const query = this.client
-      .from(this.table)
-      .update({ status: "expired", updated_at: now.toISOString() })
-      .eq("status", "active")
-      .lt("expires_at", now.toISOString())
-      .select("*");
-    const { data, error } = await (query as unknown as Promise<{ data: unknown[]; error: unknown }>);
-    if (error) {
-      throw new Error(typeof error === "object" && error && "message" in error ? String((error as { message: unknown }).message) : String(error));
-    }
-    return Array.isArray(data) ? data.map(fromDb) : [];
+  private async transitionOne(action: "attempt" | "verify" | "cancel", challengeId: string, now: Date, reason?: string) {
+    const [changed] = await this.transition(action, now, challengeId, reason);
+    return changed ?? null;
+  }
+
+  private async transition(action: "attempt" | "verify" | "cancel" | "expire", now: Date, challengeId?: string, reason?: string) {
+    const data = await unwrap(this.client.rpc("in_app_otp_transition", {
+      p_table: `public."${this.table.replaceAll('"', '""')}"`,
+      p_action: action,
+      p_now: now.toISOString(),
+      p_id: challengeId ?? null,
+      p_reason: reason ?? null,
+    }));
+    if (!Array.isArray(data)) throw new Error("Supabase OTP transition returned an invalid result");
+    return data.map(fromDb);
+  }
+
+  expireBefore(now: Date): Promise<OtpChallengeRecord[]> {
+    return this.transition("expire", now);
   }
 }
 
@@ -202,5 +171,94 @@ create unique index if not exists in_app_otp_one_active_subject
   on public.in_app_otp_challenges (tenant_id, purpose, subject_type, subject_id)
   where status = 'active';
 
+create index if not exists in_app_otp_active_expiry
+  on public.in_app_otp_challenges (expires_at)
+  where status = 'active';
+
 alter table public.in_app_otp_challenges enable row level security;
+revoke all on table public.in_app_otp_challenges from public, anon, authenticated;
+grant select, insert, update on table public.in_app_otp_challenges to service_role;
+
+create or replace function public.in_app_otp_replace(p_table regclass, p_challenge jsonb)
+returns jsonb
+language plpgsql
+set search_path = pg_catalog, public
+as $replace$
+declare
+  saved jsonb;
+  issued_at timestamptz := (p_challenge->>'created_at')::timestamptz;
+begin
+  perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+    p_table::oid, p_challenge->>'tenant_id', p_challenge->>'purpose',
+    p_challenge->>'subject_type', p_challenge->>'subject_id'
+  )::text, 0));
+
+  execute format($sql$
+    update %s set
+      status = case when expires_at <= $2 then 'expired' else 'cancelled' end,
+      cancelled_at = case when expires_at > $2 then $2 else cancelled_at end,
+      updated_at = $2,
+      metadata = case when expires_at > $2 then metadata || '{"cancelReason":"replaced_by_new_active_challenge"}'::jsonb else metadata end
+    where status = 'active'
+      and tenant_id = $1->>'tenant_id' and purpose = $1->>'purpose'
+      and subject_type = $1->>'subject_type' and subject_id = $1->>'subject_id'
+  $sql$, p_table) using p_challenge, issued_at;
+
+  execute format($sql$
+    insert into %1$s as c (id, tenant_id, purpose, subject_type, subject_id,
+      viewer_user_id, verifier_user_id, code_hash, status, attempt_count, max_attempts,
+      expires_at, verified_at, cancelled_at, created_at, updated_at, metadata)
+    select id, tenant_id, purpose, subject_type, subject_id,
+      viewer_user_id, verifier_user_id, code_hash, status, attempt_count, max_attempts,
+      expires_at, verified_at, cancelled_at, created_at, updated_at, metadata
+    from jsonb_populate_record(null::%1$s, $1)
+    returning to_jsonb(c)
+  $sql$, p_table) into saved using p_challenge;
+  return saved;
+end
+$replace$;
+
+create or replace function public.in_app_otp_transition(
+  p_table regclass, p_action text, p_now timestamptz, p_id uuid, p_reason text
+)
+returns jsonb
+language plpgsql
+set search_path = pg_catalog, public
+as $transition$
+declare
+  changed_rows jsonb;
+begin
+  if p_action not in ('attempt', 'verify', 'cancel', 'expire') or (p_action <> 'expire' and p_id is null) then
+    raise exception 'Invalid OTP challenge transition';
+  end if;
+
+  execute format($sql$
+    with changed as (
+      update %s as c set
+        attempt_count = case when $1 = 'attempt' then attempt_count + 1 else attempt_count end,
+        status = case
+          when $1 = 'attempt' and attempt_count + 1 >= max_attempts then 'locked'
+          when $1 = 'verify' then 'verified'
+          when $1 = 'cancel' then 'cancelled'
+          when $1 = 'expire' then 'expired'
+          else status
+        end,
+        verified_at = case when $1 = 'verify' then $2 else verified_at end,
+        cancelled_at = case when $1 = 'cancel' then $2 else cancelled_at end,
+        metadata = case when $1 = 'cancel' and $4 is not null then metadata || jsonb_build_object('cancelReason', $4) else metadata end,
+        updated_at = $2
+      where status = 'active'
+        and (($1 = 'expire' and expires_at <= $2) or ($1 <> 'expire' and id = $3 and expires_at > $2))
+      returning to_jsonb(c) as row_data
+    )
+    select coalesce(jsonb_agg(row_data), '[]'::jsonb) from changed
+  $sql$, p_table) into changed_rows using p_action, p_now, p_id, p_reason;
+  return changed_rows;
+end
+$transition$;
+
+revoke all on function public.in_app_otp_replace(regclass, jsonb) from public, anon, authenticated;
+revoke all on function public.in_app_otp_transition(regclass, text, timestamptz, uuid, text) from public, anon, authenticated;
+grant execute on function public.in_app_otp_replace(regclass, jsonb) to service_role;
+grant execute on function public.in_app_otp_transition(regclass, text, timestamptz, uuid, text) to service_role;
 `;

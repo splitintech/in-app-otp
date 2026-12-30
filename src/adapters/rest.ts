@@ -28,11 +28,9 @@ async function requestJson<T>(
   init: RequestInit = {},
 ): Promise<T> {
   const fetcher = options.fetchImpl ?? fetch;
-  const headers = {
-    "Content-Type": "application/json",
-    ...(await options.getHeaders?.()),
-    ...init.headers,
-  };
+  const headers = new Headers(await options.getHeaders?.());
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
   const response = await fetcher(`${options.baseUrl.replace(/\/$/, "")}${path}`, { ...init, headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {

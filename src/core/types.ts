@@ -137,16 +137,21 @@ export type CreateOtpChallengeResult = OtpServiceResult<OtpPublicChallenge> & {
 };
 
 export type OtpChallengeStore = {
-  upsertActiveChallenge(challenge: OtpChallengeRecord): Promise<OtpChallengeRecord>;
+  /** Atomically replace any active challenge for this subject. */
+  upsertActiveChallenge(challenge: OtpChallengeRecord & { plainCode?: string }): Promise<OtpChallengeRecord>;
   findById(challengeId: string): Promise<OtpChallengeRecord | null>;
   findActiveBySubject(key: OtpChallengeKey): Promise<OtpChallengeRecord | null>;
+  /** Increment the persisted count once, and lock at the limit, only while active and unexpired. */
   incrementAttemptsAndMaybeLock(
     challengeId: string,
     maxAttempts: number,
     now: Date,
   ): Promise<OtpChallengeRecord | null>;
+  /** Return a record only if this call transitioned an active, unexpired challenge to verified. */
   markVerified(challengeId: string, now: Date): Promise<OtpChallengeRecord | null>;
+  /** Return a record only if this call transitioned an active, unexpired challenge to cancelled. */
   markCancelled(challengeId: string, now: Date, reason?: string): Promise<OtpChallengeRecord | null>;
+  /** Transition only active records at or before the deadline and return the changed rows. */
   expireBefore(now: Date): Promise<OtpChallengeRecord[]>;
   getPlainCodeForViewer?(challengeId: string): Promise<string | null>;
 };
@@ -155,4 +160,4 @@ export type OtpHttpCreateChallengeRequest = CreateOtpChallengeInput;
 export type OtpHttpVerifyChallengeRequest = Pick<VerifyOtpChallengeInput, "code">;
 export type OtpHttpCancelChallengeRequest = Pick<CancelOtpChallengeInput, "reason">;
 
-export type OtpHttpChallengeResponse = OtpServiceResult<OtpPublicChallenge>;
+export type OtpHttpChallengeResponse = CreateOtpChallengeResult;

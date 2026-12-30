@@ -1,7 +1,7 @@
 import type { OtpChallengeKey, OtpChallengeRecord, OtpChallengeStore } from "../core/types";
 
 function subjectKey(key: OtpChallengeKey): string {
-  return [key.tenantId, key.purpose, key.subjectType, key.subjectId].join("::");
+  return JSON.stringify([key.tenantId, key.purpose, key.subjectType, key.subjectId]);
 }
 
 function cloneChallenge(challenge: OtpChallengeRecord): OtpChallengeRecord {
@@ -32,13 +32,18 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
   async upsertActiveChallenge(challenge: OtpChallengeRecord & { plainCode?: string }): Promise<OtpChallengeRecord> {
     const key = subjectKey(challenge);
     const now = challenge.createdAt;
+    if (this.byId.has(challenge.id)) throw new Error("OTP challenge ID already exists");
 
     for (const existing of this.byId.values()) {
       if (existing.status === "active" && subjectKey(existing) === key) {
-        existing.status = "cancelled";
-        existing.cancelledAt = now;
+        if (existing.expiresAt <= now) {
+          existing.status = "expired";
+        } else {
+          existing.status = "cancelled";
+          existing.cancelledAt = now;
+          existing.metadata = { ...existing.metadata, cancelReason: "replaced_by_new_active_challenge" };
+        }
         existing.updatedAt = now;
-        existing.metadata = { ...existing.metadata, cancelReason: "replaced_by_new_active_challenge" };
         this.plainCodes.delete(existing.id);
       }
     }
@@ -68,15 +73,15 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
 
   async incrementAttemptsAndMaybeLock(
     challengeId: string,
-    maxAttempts: number,
+    _maxAttempts: number,
     now: Date,
   ): Promise<OtpChallengeRecord | null> {
-    const challenge = this.byId.get(challengeId);
+    const challenge = this.activeAt(challengeId, now);
     if (!challenge) return null;
 
     challenge.attemptCount += 1;
     challenge.updatedAt = now;
-    if (challenge.attemptCount >= maxAttempts && challenge.status === "active") {
+    if (challenge.attemptCount >= challenge.maxAttempts) {
       challenge.status = "locked";
       this.plainCodes.delete(challenge.id);
     }
@@ -84,7 +89,7 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
   }
 
   async markVerified(challengeId: string, now: Date): Promise<OtpChallengeRecord | null> {
-    const challenge = this.byId.get(challengeId);
+    const challenge = this.activeAt(challengeId, now);
     if (!challenge) return null;
 
     challenge.status = "verified";
@@ -95,7 +100,7 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
   }
 
   async markCancelled(challengeId: string, now: Date, reason?: string): Promise<OtpChallengeRecord | null> {
-    const challenge = this.byId.get(challengeId);
+    const challenge = this.activeAt(challengeId, now);
     if (!challenge) return null;
 
     challenge.status = "cancelled";
@@ -123,5 +128,10 @@ export class InMemoryOtpChallengeStore implements OtpChallengeStore {
 
   async getPlainCodeForViewer(challengeId: string): Promise<string | null> {
     return this.plainCodes.get(challengeId) ?? null;
+  }
+
+  private activeAt(challengeId: string, now: Date): OtpChallengeRecord | undefined {
+    const challenge = this.byId.get(challengeId);
+    return challenge?.status === "active" && challenge.expiresAt > now ? challenge : undefined;
   }
 }

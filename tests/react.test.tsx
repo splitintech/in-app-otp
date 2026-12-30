@@ -4,9 +4,10 @@ import { OtpCodeDisplay, OtpCountdown, OtpEntryForm, OtpStatusBanner } from "../
 
 describe("React OTP primitives", () => {
   it("renders four display digits", () => {
-    render(<OtpCodeDisplay code="1234" />);
-    expect(screen.getByLabelText("Digit 1").textContent).toBe("1");
-    expect(screen.getByLabelText("Digit 4").textContent).toBe("4");
+    const { rerender } = render(<OtpCodeDisplay code="1234" />);
+    expect(screen.getByRole("group", { name: "One-time verification code: 1 2 3 4" }).textContent).toBe("1234");
+    rerender(<OtpCodeDisplay code="1234" masked />);
+    expect(screen.getByRole("group", { name: "One-time verification code, masked" }).textContent).toBe("••••");
   });
 
   it("accepts numeric entry and disables submit until complete", () => {

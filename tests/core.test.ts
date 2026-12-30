@@ -6,6 +6,7 @@ import {
   createOtpChallenge,
   expireOtpChallenges,
   generateNumericOtp,
+  getOtpChallengeForViewer,
   verifyOtpChallenge,
 } from "../src/server";
 import type { OtpServiceDeps } from "../src/core/types";
@@ -123,12 +124,52 @@ describe("core OTP service", () => {
     expect((await serviceDeps.store.findActiveBySubject(createInput))?.id).toBe("challenge-2");
   });
 
-  it("does not expose plaintext OTP to the verifier", async () => {
+  it("does not expose plaintext OTP to the verifier or event consumers", async () => {
     const serviceDeps = deps();
+    const actor = { id: "verifier-1" };
+    const created = await createOtpChallenge({ ...createInput, actor }, serviceDeps);
+    expect(created.viewerCode).toBeUndefined();
+    const verifier = await getOtpChallengeForViewer({ challengeId: "challenge-1", actor }, serviceDeps);
+    expect(verifier.challenge?.code).toBeUndefined();
+
+    const viewer = await getOtpChallengeForViewer({ challengeId: "challenge-1", actor: createInput.actor }, serviceDeps);
+    expect(viewer.challenge?.code).toBe("1234");
+    expect(JSON.stringify(vi.mocked(serviceDeps.onEvent!).mock.calls)).not.toContain('"code":"1234"');
+  });
+
+  it("requires the bound verifier when the host grants broader permissions", async () => {
+    const serviceDeps = deps({ authorize: () => true });
     await createOtpChallenge(createInput, serviceDeps);
+    const result = await verifyOtpChallenge({ actor: createInput.actor, challengeId: "challenge-1", code: "1234" }, serviceDeps);
+    expect(result.code).toBe("OTP_UNAUTHORIZED");
+    expect((await serviceDeps.store.findById("challenge-1"))?.attemptCount).toBe(0);
+  });
 
-    const viewed = await serviceDeps.store.findById("challenge-1");
+  it("emits exactly one verification when both comparisons finish before the writes", async () => {
+    let comparisons = 0;
+    let release!: () => void;
+    const comparing = new Promise<void>((resolve) => { release = resolve; });
+    const serviceDeps = deps({ compareCode: async () => {
+      if (++comparisons === 2) release();
+      await comparing;
+      return true;
+    } });
+    await createOtpChallenge(createInput, serviceDeps);
+    const input = { actor: { id: "verifier-1" }, challengeId: "challenge-1", code: "1234" };
+    const results = await Promise.all([verifyOtpChallenge(input, serviceDeps), verifyOtpChallenge(input, serviceDeps)]);
+    expect(results.map(({ code }) => code).sort()).toEqual(["OTP_ALREADY_VERIFIED", "OTP_VERIFIED"]);
+    expect(vi.mocked(serviceDeps.onEvent!).mock.calls.filter(([event]) => event.type === "verified")).toHaveLength(1);
+  });
 
-    expect(viewed).not.toHaveProperty("code");
+  it("rejects a correct comparison that finishes at the expiry deadline", async () => {
+    let now = new Date("2026-05-20T12:00:00.000Z");
+    const serviceDeps = deps({
+      clock: { now: () => now },
+      compareCode: () => { now = new Date("2026-05-20T12:00:01.000Z"); return true; },
+    });
+    await createOtpChallenge({ ...createInput, ttlSeconds: 1 }, serviceDeps);
+    const result = await verifyOtpChallenge({ actor: { id: "verifier-1" }, challengeId: "challenge-1", code: "1234" }, serviceDeps);
+    expect(result.code).toBe("OTP_EXPIRED");
+    expect((await serviceDeps.store.findById("challenge-1"))?.status).toBe("expired");
   });
 });

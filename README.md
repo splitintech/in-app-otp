@@ -10,7 +10,6 @@
 
 <p align="center">
   <a href="https://github.com/splitintech/in-app-otp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
-  <a href="https://www.npmjs.com/package/@splitin/in-app-otp"><img src="https://img.shields.io/badge/npm-@splitin/in--app--otp-cb3837" alt="npm package"></a>
   <a href="https://github.com/splitintech/in-app-otp"><img src="https://img.shields.io/badge/product-open--internal--tools-orange" alt="Open Internal Tools"></a>
 </p>
 
@@ -77,21 +76,19 @@ Built internally at SplitIn, open sourced as a **package** others can install. I
 
 ## Getting started
 
-```bash
-npm install @splitin/in-app-otp
-```
-
-From this hub:
+The supported distribution for the `0.2.0` candidate is a tarball built from a reviewed Git revision. Use Node.js 22 or 24. The public npm registry returned HTTP 404 for `0.2.0` during qualification. [Readiness verification](docs/plans/2026-12-30-functional-readiness-implementation.md).
 
 ```sh
 git clone https://github.com/splitintech/in-app-otp.git
 cd in-app-otp
-npm install
+git checkout <reviewed-revision>
+npm ci
 npm run build
-npm test
+npm run check:packed
+npm pack
 ```
 
-Work in sync with other contributors and agents. PRs stay in `in-app-otp/`.
+In the consuming project, run `npm install /path/to/splitin-in-app-otp-0.2.0.tgz`. Keep the revision and tarball digest in the host's release record.
 
 ## Use cases
 
@@ -115,7 +112,11 @@ Ten ways developers integrate `@splitin/in-app-otp` so one authenticated actor s
 - `subject`: the protected object, such as a `tour_session`, `trip`, `booking`, or `order`.
 - `purpose`: the verification reason, such as `splitin.live_tour.start` or `rickshaw.trip.start`.
 
-The package defaults to 4 numeric digits, a 5 minute TTL, and 5 attempts. The server stores only `codeHash`; plaintext OTPs are returned only as an ephemeral server result or through an explicitly configured ephemeral viewer-code store.
+The package defaults to 4 numeric digits, a 5 minute TTL, and 5 attempts. The trusted host sets limits and supplies its server clock. A challenge expires at `now >= expiresAt`. Each wrong submission by the bound verifier consumes one attempt. The attempt that reaches the limit locks the challenge. A terminal challenge stays verified, expired, cancelled, or locked. Creating a challenge for the same tenant, purpose and subject replaces the active predecessor. Use the challenge ID supplied for that handoff on every request.
+
+The host authenticates both sessions and takes the tenant, subject, participant IDs, expiry and attempt limit from trusted records and policy. Pass the authenticated actor, including the tenant, to the package. Add a host `authorize` check for access to the underlying subject. The default policy permits either assigned participant to create, read status or cancel, and the bound verifier to redeem. The host can narrow these permissions. On session loss, clear cached viewer UI, require sign-in again and recheck the same challenge on the server.
+
+The durable store persists `codeHash`. The plaintext `viewerCode` appears in the creation response only when the authenticated creator is the viewer. For viewer refresh or verifier-initiated creation, use a separate short-lived, server-side viewer delivery store implementing `getPlainCodeForViewer`. This store receives transient `plainCode` from `upsertActiveChallenge` and must clear it on replacement, cancellation, verification, locking and expiry. A hash-only host can let the viewer create the challenge and issue a replacement if the initial code display is lost. Package events omit plaintext.
 
 ## Server usage
 
@@ -175,7 +176,7 @@ function VerifierScreen({ client, challengeId }: any) {
     <OtpEntryForm
       value={otp.value}
       onChange={otp.setValue}
-      onSubmit={otp.verify}
+      onSubmit={() => otp.verify().catch(() => undefined)}
       loading={otp.loading}
       error={otp.error?.message}
     />
@@ -199,21 +200,20 @@ type OtpHttpChallengeResponse = {
   ok: boolean;
   code: string;
   challenge?: OtpPublicChallenge;
+  viewerCode?: string;
   message?: string;
 };
 ```
 
-`codeHash` is never returned. Verifier responses never include the plaintext OTP.
+`codeHash` stays in the server store. Serve these routes over HTTPS with authenticated session middleware and `Cache-Control: no-store`. Keep the protected business transition on the server. Apply it idempotently using the verified challenge ID and reconcile committed challenges after downstream failures. Use the host's session revocation, CSRF protection for cookie-based requests, limits per actor and subject, audit and retention.
 
 ## Supabase adapter
 
-Use `SupabaseOtpChallengeStore` with a service-role Supabase client. The package exports `SUPABASE_IN_APP_OTP_MIGRATION_SQL` as a starting migration template.
+Apply `SUPABASE_IN_APP_OTP_MIGRATION_SQL` before switching an existing host to the new adapter. The migration preserves current challenge rows, adds service-only SQL functions and makes replacement and all terminal updates atomic. Use `SupabaseOtpChallengeStore` with a server-side service-role client. Give users their status and viewer-code responses through authenticated application routes. For a custom table, match the columns and indexes and configure the same server-only grants and RLS.
 
-Recommended RLS posture:
+Custom stores must implement replacement as one transaction and write attempts and terminal status only while a challenge is still active and unexpired. Return the row only when the requested write happened and return `null` for a lost race. Keep the challenge ID, participants, expiry and attempt limit fixed after issuance.
 
-- users can read only challenges where they are `viewer_user_id` or `verifier_user_id`;
-- only service role can create, verify, cancel, lock, or expire challenges;
-- plaintext OTP is never stored in Postgres.
+To rehearse the packaged host locally, install PostgreSQL server command-line tools and run `npx playwright install chromium webkit`, `npm run build`, then `npm run check:host`. On Linux, add `--with-deps` to install browser system dependencies. The fixture creates a disposable local database and uses independent authenticated Chromium and WebKit contexts. [Readiness verification](docs/plans/2026-12-30-functional-readiness-implementation.md).
 
 ## Django / Rickshaw guidance
 
@@ -229,7 +229,7 @@ For SplitIn live tours, the intended future integration is:
 - `viewerUserId = renter_id`
 - `verifierUserId = guide_id`
 
-The guide initiates the live-tour start, the renter sees the OTP in-app, and the guide enters it before the tour can transition from `starting` to `live`.
+The guide initiates the live-tour start, the renter sees the OTP in-app through the host's viewer delivery store, and the guide enters it before the tour can transition from `starting` to `live`.
 
 ## Careers
 

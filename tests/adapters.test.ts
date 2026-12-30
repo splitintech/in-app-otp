@@ -23,8 +23,12 @@ function deps(): OtpServiceDeps {
 
 describe("adapter contracts", () => {
   it("REST adapter sends expected payloads", async () => {
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ ok: true, code: "OTP_CREATED" }), { status: 200 }));
-    const client = createOtpRestClient({ baseUrl: "https://example.test", fetchImpl: fetchImpl as any });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ ok: true, code: "OTP_CREATED" }), { status: 200 }));
+    const client = createOtpRestClient({
+      baseUrl: "https://example.test",
+      fetchImpl,
+      getHeaders: () => new Headers({ "X-Test-Session": "fixture" }),
+    });
 
     await client.verifyChallenge({ actor: { id: "verifier-1" }, challengeId: "c1", code: "1234" });
 
@@ -32,6 +36,7 @@ describe("adapter contracts", () => {
       method: "POST",
       body: JSON.stringify({ code: "1234" }),
     }));
+    expect(new Headers(fetchImpl.mock.calls[0][1]?.headers).get("X-Test-Session")).toBe("fixture");
   });
 
   it("Express helper maps create and auth failures", async () => {
@@ -67,7 +72,7 @@ describe("adapter contracts", () => {
   it("Supabase adapter maps rows without plaintext OTP", async () => {
     const calls: unknown[] = [];
     const row = {
-      id: "challenge-1",
+      id: "0877d024-e055-41fb-9501-94a4f8e30b16",
       tenant_id: "splitin",
       purpose: "splitin.live_tour.start",
       subject_type: "tour_session",
@@ -88,17 +93,18 @@ describe("adapter contracts", () => {
     const query: any = {
       select: vi.fn(() => query),
       eq: vi.fn(() => query),
-      lt: vi.fn(() => query),
-      update: vi.fn((payload) => { calls.push(payload); return query; }),
-      insert: vi.fn((payload) => { calls.push(payload); return query; }),
-      single: vi.fn(async () => ({ data: row, error: null })),
       maybeSingle: vi.fn(async () => ({ data: row, error: null })),
     };
-    const store = new SupabaseOtpChallengeStore({ client: { from: () => query } });
+    const store = new SupabaseOtpChallengeStore({ client: {
+      from: () => query,
+      rpc: async (_name, payload) => { calls.push(payload); return { data: row, error: null }; },
+    } });
 
-    const found = await store.findById("challenge-1");
+    const found = await store.findById(row.id);
 
     expect(found?.codeHash).toBe("hash:1234");
-    expect(JSON.stringify(calls)).not.toContain('"code":"1234"');
+    const challenge = { ...found!, plainCode: "1234" };
+    await store.upsertActiveChallenge(challenge);
+    expect(JSON.stringify(calls)).not.toContain('"plainCode"');
   });
 });

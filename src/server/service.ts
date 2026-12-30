@@ -14,7 +14,7 @@ import {
   type OtpServiceResult,
   type VerifyOtpChallengeInput,
 } from "../core/types";
-import { isViewer, normalizeOtpCode, toPublicChallenge } from "../core/sanitize";
+import { isVerifier, isViewer, normalizeOtpCode, toPublicChallenge } from "../core/sanitize";
 
 function fail<T>(code: OtpServiceResult<T>["code"], message: string): OtpServiceResult<T> {
   return { ok: false, code, message };
@@ -24,12 +24,34 @@ function addSeconds(date: Date, seconds: number): Date {
   return new Date(date.getTime() + seconds * 1000);
 }
 
+function inactiveResult(challenge: OtpChallengeRecord | null, now: Date): OtpServiceResult | null {
+  if (!challenge || challenge.status === "cancelled") return fail("OTP_NOT_FOUND", "OTP challenge is not active");
+  if (challenge.status === "verified") return fail("OTP_ALREADY_VERIFIED", "OTP challenge is already verified");
+  if (challenge.status === "locked") return fail("OTP_LOCKED", "OTP challenge is locked");
+  if (challenge.status === "expired" || challenge.expiresAt <= now) return fail("OTP_EXPIRED", "OTP challenge has expired");
+  return null;
+}
+
+async function rejectedTransition(deps: OtpServiceDeps, challengeId: string, now: Date): Promise<OtpServiceResult> {
+  const current = await expireIfDue(deps.store, await deps.store.findById(challengeId), now);
+  return inactiveResult(current, now) ?? fail("OTP_NOT_FOUND", "OTP challenge was not updated");
+}
+
+async function expireIfDue(store: OtpChallengeStore, challenge: OtpChallengeRecord | null, now: Date) {
+  if (challenge?.status === "active" && challenge.expiresAt <= now) {
+    await store.expireBefore(now);
+    return store.findById(challenge.id);
+  }
+  return challenge;
+}
+
 async function ensureAuthorized(
   deps: OtpServiceDeps,
   action: "create" | "view" | "verify" | "cancel",
   challenge: OtpPublicChallenge,
   actor: CreateOtpChallengeInput["actor"],
 ): Promise<boolean> {
+  if (actor?.tenantId !== undefined && actor.tenantId !== challenge.tenantId) return false;
   return Boolean(await deps.authorize({ action, challenge, actor }));
 }
 
@@ -44,6 +66,15 @@ export async function createOtpChallenge(
   const now = deps.clock.now();
   const ttlSeconds = input.ttlSeconds ?? DEFAULT_OTP_TTL_SECONDS;
   const maxAttempts = input.maxAttempts ?? DEFAULT_OTP_MAX_ATTEMPTS;
+  const expiresAt = addSeconds(now, ttlSeconds);
+  const bindings = [input.tenantId, input.purpose, input.subjectType, input.subjectId, input.viewerUserId, input.verifierUserId];
+  if (bindings.some((binding) => typeof binding !== "string" || !binding.trim()) || input.viewerUserId === input.verifierUserId) {
+    return fail("OTP_INVALID", "OTP requires a subject and two distinct participants");
+  }
+  if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1 || !Number.isFinite(expiresAt.getTime()) ||
+      !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 2_147_483_647) {
+    return fail("OTP_INVALID", "OTP expiry and attempt limit must be positive whole numbers");
+  }
   const id = deps.generateId();
   const code = deps.generateCode(DEFAULT_OTP_DIGITS);
 
@@ -62,7 +93,7 @@ export async function createOtpChallenge(
     status: "active",
     attemptCount: 0,
     maxAttempts,
-    expiresAt: addSeconds(now, ttlSeconds),
+    expiresAt,
     verifiedAt: null,
     cancelledAt: null,
     createdAt: now,
@@ -85,27 +116,33 @@ export async function createOtpChallenge(
   const publicChallenge = toPublicChallenge(saved);
   await emit(deps, "created", publicChallenge, { actor: input.actor, code: "OTP_CREATED" });
 
-  return { ok: true, code: "OTP_CREATED", challenge: publicChallenge, viewerCode: code };
+  return {
+    ok: true,
+    code: "OTP_CREATED",
+    challenge: publicChallenge,
+    ...(isViewer(saved, input.actor?.id) ? { viewerCode: code } : {}),
+  };
 }
 
 export async function getOtpChallengeForViewer(
   input: GetOtpChallengeInput,
   deps: OtpServiceDeps,
 ): Promise<OtpServiceResult<OtpPublicChallenge>> {
-  await deps.store.expireBefore(deps.clock.now());
-  const challenge = await deps.store.findById(input.challengeId);
-  if (!challenge) return fail("OTP_NOT_FOUND", "OTP challenge was not found");
+  const existing = await deps.store.findById(input.challengeId);
+  if (!existing) return fail("OTP_NOT_FOUND", "OTP challenge was not found");
 
-  const publicChallenge = toPublicChallenge(challenge);
-  if (!(await ensureAuthorized(deps, "view", publicChallenge, input.actor))) {
+  if (!(await ensureAuthorized(deps, "view", toPublicChallenge(existing), input.actor))) {
     return fail("OTP_UNAUTHORIZED", "Not authorized to view this OTP challenge");
   }
 
-  const plainCode = isViewer(challenge, input.actor?.id)
+  const challenge = await expireIfDue(deps.store, existing, deps.clock.now());
+  if (!challenge) return fail("OTP_NOT_FOUND", "OTP challenge was not found");
+  const publicChallenge = toPublicChallenge(challenge);
+  const plainCode = challenge.status === "active" && isViewer(challenge, input.actor?.id)
     ? await deps.store.getPlainCodeForViewer?.(challenge.id)
     : null;
   const responseChallenge = toPublicChallenge(challenge, plainCode ?? undefined);
-  await emit(deps, "viewed", responseChallenge, { actor: input.actor });
+  await emit(deps, "viewed", publicChallenge, { actor: input.actor });
   return { ok: true, code: "OTP_CREATED", challenge: responseChallenge };
 }
 
@@ -113,37 +150,27 @@ export async function verifyOtpChallenge(
   input: VerifyOtpChallengeInput,
   deps: OtpServiceDeps,
 ): Promise<OtpServiceResult<OtpPublicChallenge>> {
-  const now = deps.clock.now();
-  await deps.store.expireBefore(now);
-
   const challenge = await deps.store.findById(input.challengeId);
   if (!challenge) return fail("OTP_NOT_FOUND", "OTP challenge was not found");
 
   const publicChallenge = toPublicChallenge(challenge);
-  if (!(await ensureAuthorized(deps, "verify", publicChallenge, input.actor))) {
+  if (!isVerifier(challenge, input.actor?.id) || !(await ensureAuthorized(deps, "verify", publicChallenge, input.actor))) {
     return fail("OTP_UNAUTHORIZED", "Not authorized to verify this OTP challenge");
   }
 
-  if (challenge.status === "verified") {
-    return fail("OTP_ALREADY_VERIFIED", "OTP challenge is already verified");
-  }
-  if (challenge.status === "locked") {
-    return fail("OTP_LOCKED", "OTP challenge is locked");
-  }
-  if (challenge.status !== "active") {
-    return fail(challenge.status === "expired" ? "OTP_EXPIRED" : "OTP_NOT_FOUND", "OTP challenge is not active");
-  }
-  if (challenge.expiresAt.getTime() <= now.getTime()) {
-    await deps.store.expireBefore(now);
-    return fail("OTP_EXPIRED", "OTP challenge has expired");
-  }
+  const now = deps.clock.now();
+  const current = await expireIfDue(deps.store, challenge, now);
+  const inactive = inactiveResult(current, now);
+  if (inactive) return inactive;
 
-  const normalized = normalizeOtpCode(input.code, DEFAULT_OTP_DIGITS);
+  const normalized = typeof input.code === "string" ? normalizeOtpCode(input.code, DEFAULT_OTP_DIGITS) : "";
   const matches = normalized.length === DEFAULT_OTP_DIGITS && await deps.compareCode(normalized, challenge.codeHash, publicChallenge);
+  const transitionTime = deps.clock.now();
 
   if (!matches) {
-    const updated = await deps.store.incrementAttemptsAndMaybeLock(challenge.id, challenge.maxAttempts, now);
-    const failedChallenge = updated ? toPublicChallenge(updated) : publicChallenge;
+    const updated = await deps.store.incrementAttemptsAndMaybeLock(challenge.id, challenge.maxAttempts, transitionTime);
+    if (!updated) return rejectedTransition(deps, challenge.id, transitionTime);
+    const failedChallenge = toPublicChallenge(updated);
     await emit(deps, failedChallenge.status === "locked" ? "locked" : "failed", failedChallenge, {
       actor: input.actor,
       code: failedChallenge.status === "locked" ? "OTP_LOCKED" : "OTP_INVALID",
@@ -151,8 +178,9 @@ export async function verifyOtpChallenge(
     return fail(failedChallenge.status === "locked" ? "OTP_LOCKED" : "OTP_INVALID", "Invalid OTP code");
   }
 
-  const verified = await deps.store.markVerified(challenge.id, now);
-  const verifiedChallenge = toPublicChallenge(verified ?? challenge);
+  const verified = await deps.store.markVerified(challenge.id, transitionTime);
+  if (!verified) return rejectedTransition(deps, challenge.id, transitionTime);
+  const verifiedChallenge = toPublicChallenge(verified);
   await emit(deps, "verified", verifiedChallenge, { actor: input.actor, code: "OTP_VERIFIED" });
   return { ok: true, code: "OTP_VERIFIED", challenge: verifiedChallenge };
 }
@@ -161,7 +189,6 @@ export async function cancelOtpChallenge(
   input: CancelOtpChallengeInput,
   deps: OtpServiceDeps,
 ): Promise<OtpServiceResult<OtpPublicChallenge>> {
-  const now = deps.clock.now();
   const challenge = await deps.store.findById(input.challengeId);
   if (!challenge) return fail("OTP_NOT_FOUND", "OTP challenge was not found");
 
@@ -170,8 +197,10 @@ export async function cancelOtpChallenge(
     return fail("OTP_UNAUTHORIZED", "Not authorized to cancel this OTP challenge");
   }
 
+  const now = deps.clock.now();
   const cancelled = await deps.store.markCancelled(challenge.id, now, input.reason);
-  const cancelledChallenge = toPublicChallenge(cancelled ?? challenge);
+  if (!cancelled) return rejectedTransition(deps, challenge.id, now);
+  const cancelledChallenge = toPublicChallenge(cancelled);
   await emit(deps, "cancelled", cancelledChallenge, { actor: input.actor, metadata: { reason: input.reason } });
   return { ok: true, code: "OTP_CANCELLED", challenge: cancelledChallenge };
 }
@@ -191,6 +220,7 @@ export async function expireOtpChallenges(
 export function createDefaultOtpAuthorization() {
   return ({ actor, action, challenge }: Parameters<OtpServiceDeps["authorize"]>[0]) => {
     if (!actor?.id) return false;
+    if (actor.tenantId !== undefined && actor.tenantId !== challenge.tenantId) return false;
     if (action === "view") return actor.id === challenge.viewerUserId || actor.id === challenge.verifierUserId;
     if (action === "verify") return actor.id === challenge.verifierUserId;
     if (action === "cancel") return actor.id === challenge.viewerUserId || actor.id === challenge.verifierUserId;

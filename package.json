@@ -31,34 +31,64 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./server": {
-      "types": "./dist/server.d.ts",
-      "import": "./dist/server.js",
-      "require": "./dist/server.cjs"
+      "import": {
+        "types": "./dist/server.d.ts",
+        "default": "./dist/server.js"
+      },
+      "require": {
+        "types": "./dist/server.d.cts",
+        "default": "./dist/server.cjs"
+      }
     },
     "./react": {
-      "types": "./dist/react/index.d.ts",
-      "import": "./dist/react/index.js",
-      "require": "./dist/react/index.cjs"
+      "import": {
+        "types": "./dist/react/index.d.ts",
+        "default": "./dist/react/index.js"
+      },
+      "require": {
+        "types": "./dist/react/index.d.cts",
+        "default": "./dist/react/index.cjs"
+      }
     },
     "./adapters/supabase": {
-      "types": "./dist/adapters/supabase.d.ts",
-      "import": "./dist/adapters/supabase.js",
-      "require": "./dist/adapters/supabase.cjs"
+      "import": {
+        "types": "./dist/adapters/supabase.d.ts",
+        "default": "./dist/adapters/supabase.js"
+      },
+      "require": {
+        "types": "./dist/adapters/supabase.d.cts",
+        "default": "./dist/adapters/supabase.cjs"
+      }
     },
     "./adapters/rest": {
-      "types": "./dist/adapters/rest.d.ts",
-      "import": "./dist/adapters/rest.js",
-      "require": "./dist/adapters/rest.cjs"
+      "import": {
+        "types": "./dist/adapters/rest.d.ts",
+        "default": "./dist/adapters/rest.js"
+      },
+      "require": {
+        "types": "./dist/adapters/rest.d.cts",
+        "default": "./dist/adapters/rest.cjs"
+      }
     },
     "./adapters/express": {
-      "types": "./dist/adapters/express.d.ts",
-      "import": "./dist/adapters/express.js",
-      "require": "./dist/adapters/express.cjs"
+      "import": {
+        "types": "./dist/adapters/express.d.ts",
+        "default": "./dist/adapters/express.js"
+      },
+      "require": {
+        "types": "./dist/adapters/express.d.cts",
+        "default": "./dist/adapters/express.cjs"
+      }
     }
   },
   "files": [
@@ -76,7 +106,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:migration": "python3 scripts/check-migration.py",
-    "check:packed": "node scripts/check-packed.mjs"
+    "check:packed": "node scripts/check-packed.mjs",
+    "check:host": "node scripts/check-durable-host.mjs"
   },
   "peerDependencies": {
     "react": "^18.0.0 || ^19.0.0",
@@ -86,7 +117,10 @@
     "@testing-library/react": "^16.3.0",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
+    "esbuild": "^0.27.7",
     "jsdom": "^26.1.0",
+    "pg": "^8.23.1",
+    "playwright": "^1.66.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tsup": "^8.5.0",

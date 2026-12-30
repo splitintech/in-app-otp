@@ -25,10 +25,11 @@ export function OtpCodeDisplay({
   }
 
   const safeCode = normalizeOtpCode(code, digits).padEnd(digits, " ");
+  const label = masked ? "One-time verification code, masked" : `One-time verification code: ${safeCode.trim().split("").join(" ")}`;
   return (
-    <div className={className} role="group" aria-label="One-time verification code">
+    <div className={className} role="group" aria-label={label}>
       {Array.from({ length: digits }).map((_, index) => (
-        <span key={index} className={digitClassName} aria-label={`Digit ${index + 1}`}>
+        <span key={index} className={digitClassName} aria-hidden="true">
           {masked && safeCode[index] !== " " ? "•" : safeCode[index]}
         </span>
       ))}
@@ -39,7 +40,7 @@ export function OtpCodeDisplay({
 export type OtpEntryFormProps = {
   value: string;
   onChange: (value: string) => void;
-  onSubmit: () => void | Promise<void>;
+  onSubmit: () => void | Promise<unknown>;
   digits?: number;
   loading?: boolean;
   disabled?: boolean;
@@ -112,6 +113,7 @@ export function OtpStatusBanner({ resultCode, challenge, error, className }: Otp
     ?? (challenge?.status === "verified" ? "OTP verified"
       : challenge?.status === "locked" ? "OTP locked after too many attempts"
         : challenge?.status === "expired" ? "OTP expired"
+          : challenge?.status === "cancelled" ? "OTP cancelled"
           : resultCode === "OTP_INVALID" ? "Invalid OTP"
             : challenge?.status === "active" ? "OTP active"
               : null);

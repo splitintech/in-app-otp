@@ -49,6 +49,7 @@ export type UseOtpViewerOptions = {
 };
 
 export function useOtpViewer(options: UseOtpViewerOptions) {
+  const { client, challengeId, createInput, autoStart } = options;
   const [challenge, setChallenge] = useState<OtpPublicChallenge | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -62,26 +63,32 @@ export function useOtpViewer(options: UseOtpViewerOptions) {
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!options.challengeId) return null;
+    if (!challengeId) return null;
     setLoading(true);
     setError(null);
     try {
-      return applyResult(await options.client.getChallenge(options.challengeId));
+      return applyResult(await client.getChallenge(challengeId));
     } catch (err) {
       const next = err instanceof Error ? err : new Error("Failed to load OTP challenge");
+      setChallenge(null);
       setError(next);
       throw next;
     } finally {
       setLoading(false);
     }
-  }, [applyResult, options]);
+  }, [applyResult, challengeId, client]);
 
-  const create = useCallback(async (input = options.createInput) => {
+  const create = useCallback(async (input = createInput) => {
     if (!input) throw new Error("createInput is required to create an OTP challenge");
     setLoading(true);
     setError(null);
     try {
-      return applyResult(await options.client.createChallenge(input));
+      const result = await client.createChallenge(input);
+      const viewerCode = "viewerCode" in result && typeof result.viewerCode === "string" ? result.viewerCode : undefined;
+      if (viewerCode && result.challenge) {
+        return applyResult({ ...result, challenge: { ...result.challenge, code: viewerCode, codeAvailable: true } });
+      }
+      return applyResult(result);
     } catch (err) {
       const next = err instanceof Error ? err : new Error("Failed to create OTP challenge");
       setError(next);
@@ -89,15 +96,15 @@ export function useOtpViewer(options: UseOtpViewerOptions) {
     } finally {
       setLoading(false);
     }
-  }, [applyResult, options]);
+  }, [applyResult, client, createInput]);
 
   const cancel = useCallback(async (reason?: string) => {
-    const id = challenge?.id ?? options.challengeId;
+    const id = challenge?.id ?? challengeId;
     if (!id) return null;
     setLoading(true);
     setError(null);
     try {
-      return applyResult(await options.client.cancelChallenge({ challengeId: id, reason } as CancelOtpChallengeInput));
+      return applyResult(await client.cancelChallenge({ challengeId: id, reason } as CancelOtpChallengeInput));
     } catch (err) {
       const next = err instanceof Error ? err : new Error("Failed to cancel OTP challenge");
       setError(next);
@@ -105,18 +112,18 @@ export function useOtpViewer(options: UseOtpViewerOptions) {
     } finally {
       setLoading(false);
     }
-  }, [applyResult, challenge?.id, options]);
+  }, [applyResult, challenge?.id, challengeId, client]);
 
   useEffect(() => {
-    if (!options.autoStart) return;
-    if (options.createInput) {
-      void create(options.createInput);
+    if (!autoStart) return;
+    if (createInput) {
+      void create(createInput).catch(() => undefined);
       return;
     }
-    if (options.challengeId) {
-      void refresh();
+    if (challengeId) {
+      void refresh().catch(() => undefined);
     }
-  }, [create, refresh, options.autoStart, options.challengeId, options.createInput]);
+  }, [create, refresh, autoStart, challengeId, createInput]);
 
   return { challenge, loading, error, create, refresh, cancel };
 }
